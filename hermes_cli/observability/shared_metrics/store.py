@@ -19,7 +19,7 @@ from hermes_cli.sqlite_util import add_column_if_missing, write_txn
 from hermes_constants import get_hermes_home
 from utils import atomic_json_write
 
-from .shared_metrics_contract import (
+from ..shared_metrics_contract import (
     CLIENT_ACTIVE_METRIC,
     COUNTER_METRICS,
     FEATURE_ADOPTION_METRIC,
@@ -30,8 +30,8 @@ from .shared_metrics_contract import (
     client_resource_is_valid,
     counter_dimensions_are_valid,
 )
-from .shared_metrics_delivery import DELIVERY_METRIC, CounterWrite, bound_deferred_writes, delivery_dimensions
-from .shared_metrics_drift import conform_counter_dimensions, counter_dimensions_shape_is_known
+from .delivery import DELIVERY_METRIC, CounterWrite, bound_deferred_writes, delivery_dimensions
+from ..shared_metrics_drift import conform_counter_dimensions, counter_dimensions_shape_is_known
 
 
 _PACKAGE_SCHEMA_VERSION = "hermes.shared_metrics.v4"
@@ -505,12 +505,16 @@ class SharedMetricsStore:
     def _write_batch(self, write: Callable[[sqlite3.Connection], None]) -> None:
         with self._deferred_lock:
             pending, self._deferred = [*self._deferred, write], []
+        claimed, resource = self._claim_overflow()
         try:
-            with self._write() as connection:
-                for item in pending:
-                    item(connection)
-                lost = self._record_overflow(connection)
-            self._settle_overflow(lost)
+            try:
+                with self._write() as connection:
+                    for item in pending:
+                        item(connection)
+                    self._record_overflow(connection, claimed, resource)
+            except BaseException:
+                self._restore_overflow(claimed)  # rolled back: the batch was not recorded
+                raise
         except sqlite3.OperationalError as exc:
             busy = "locked" in str(exc) or "busy" in str(exc)
             with self._deferred_lock:
@@ -532,21 +536,37 @@ class SharedMetricsStore:
             self._overflow_lost += lost
             logger.warning("Shared-metrics store stayed busy; dropped %d deferred updates", lost)
 
-    def _record_overflow(self, connection: sqlite3.Connection) -> int:
-        """Count dropped deferred operations inside a write that is committing anyway."""
-        lost, resource = self._overflow_lost, self._overflow_resource
-        if lost <= 0 or resource is None:
-            return 0
+    def _claim_overflow(self) -> tuple[int, dict[str, str] | None]:
+        """Take the whole uncounted overflow batch (and the resource it is counted under) under
+        ``_deferred_lock`` before a write.
+
+        The caller records exactly this batch inside its transaction and, if that transaction does
+        not commit, gives it back via ``_restore_overflow``. Claiming before the write (rather than
+        subtracting after the commit, outside the database lock) means two concurrent writers can
+        never both record the same loss, and the balance never goes negative."""
+        with self._deferred_lock:
+            resource = self._overflow_resource
+            if resource is None or self._overflow_lost <= 0:
+                return 0, resource
+            claimed, self._overflow_lost = self._overflow_lost, 0
+            return claimed, resource
+
+    def _restore_overflow(self, claimed: int) -> None:
+        """Return a claimed batch whose transaction rolled back, so a later write records it."""
+        if claimed:
+            with self._deferred_lock:
+                self._overflow_lost += claimed
+
+    def _record_overflow(
+        self, connection: sqlite3.Connection, claimed: int, resource: dict[str, str] | None
+    ) -> None:
+        """Count a claimed batch of dropped deferred operations inside a write that commits anyway."""
+        if claimed <= 0 or resource is None:
+            return
         self._record_counter_in_transaction(
             connection, DELIVERY_METRIC, delivery_dimensions("overflow"), resource,
-            _utc_now().date().isoformat(), lost,
+            _utc_now().date().isoformat(), claimed,
         )
-        return lost
-
-    def _settle_overflow(self, recorded: int) -> None:
-        if recorded:
-            with self._deferred_lock:
-                self._overflow_lost -= recorded
 
     def record_delivery(
         self, connection: sqlite3.Connection, event: str, resource: dict[str, str] | None
@@ -570,12 +590,16 @@ class SharedMetricsStore:
             pending, self._deferred = self._deferred, []
         if not pending:
             return
+        claimed, resource = self._claim_overflow()
         try:
-            with self._write(busy_timeout_ms=busy_timeout_ms) as connection:
-                for item in pending:
-                    item(connection)
-                lost = self._record_overflow(connection)
-            self._settle_overflow(lost)
+            try:
+                with self._write(busy_timeout_ms=busy_timeout_ms) as connection:
+                    for item in pending:
+                        item(connection)
+                    self._record_overflow(connection, claimed, resource)
+            except BaseException:
+                self._restore_overflow(claimed)  # rolled back: the batch was not recorded
+                raise
         except Exception as exc:
             if isinstance(exc, sqlite3.OperationalError) and ("locked" in str(exc) or "busy" in str(exc)):
                 with self._deferred_lock:  # still contended: keep them for the next write or exit drain
@@ -914,7 +938,7 @@ class SharedMetricsStore:
         """Record ``expired`` for each package retention removes while it was still owed to the
         service: never sent, never refused, and inside a send-consent window (a package the user
         never agreed to send is not a delivery failure)."""
-        from .shared_metrics_sender import CONSENT_GATE_SQL
+        from ..shared_metrics_sender import CONSENT_GATE_SQL
 
         placeholders = ",".join("?" for _ in package_ids)
         rows = connection.execute(
